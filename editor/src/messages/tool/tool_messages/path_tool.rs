@@ -2179,8 +2179,23 @@ impl Fsm for PathToolFsmState {
 					tool_data.handle_drag_toggle = true;
 				}
 
+				let tracker_before = tool_data.smoothness_tap_or_hold;
 				let smoothness_tapped = tool_data.smoothness_tap_or_hold.update(input.keyboard.get(smoothness_modifier as usize), input.mouse.position);
 				let symmetric_state = tool_data.smoothness_tap_or_hold.held();
+
+				// TEMP: logs each change of the Alt tap-or-hold tracker during a drag
+				if tracker_before != tool_data.smoothness_tap_or_hold || smoothness_tapped {
+					#[cfg(target_arch = "wasm32")]
+					let now = js_sys::Date::now();
+					#[cfg(not(target_arch = "wasm32"))]
+					let now = 0.;
+					let tap = if smoothness_tapped { " TAP" } else { "" };
+					log::info!(
+						"[alt] tracker {tracker_before:?} -> {:?}{tap} at {now:.0} ms, pointer {:?}",
+						tool_data.smoothness_tap_or_hold,
+						input.mouse.position
+					);
+				}
 
 				// Logic for molding segment
 				if let Some(segment) = &mut tool_data.segment

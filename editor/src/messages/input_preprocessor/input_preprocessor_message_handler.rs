@@ -40,6 +40,24 @@ impl<'a> MessageHandler<InputPreprocessorMessage, InputPreprocessorMessageContex
 	fn process_message(&mut self, message: InputPreprocessorMessage, responses: &mut VecDeque<Message>, context: InputPreprocessorMessageContext<'a>) {
 		let InputPreprocessorMessageContext { environment, viewport } = context;
 
+		// TEMP: logs each change of the Alt key's state, with the event that changed it
+		let alt_before = self.keyboard.get(Key::Alt as usize);
+		let alt_source = match &message {
+			InputPreprocessorMessage::KeyDown { key: Key::Alt, .. } => "Alt key down event",
+			InputPreprocessorMessage::KeyUp { key: Key::Alt, .. } => "Alt key up event",
+			InputPreprocessorMessage::KeyDown { .. } => "other key down event",
+			InputPreprocessorMessage::KeyUp { .. } => "other key up event",
+			InputPreprocessorMessage::PointerMove { .. } => "pointer move modifiers",
+			InputPreprocessorMessage::PointerDown { .. } => "pointer down modifiers",
+			InputPreprocessorMessage::PointerUp { .. } => "pointer up modifiers",
+			InputPreprocessorMessage::PointerShake { .. } => "pointer shake modifiers",
+			_ => "other event",
+		};
+		let alt_key_event = matches!(
+			&message,
+			InputPreprocessorMessage::KeyDown { key: Key::Alt, .. } | InputPreprocessorMessage::KeyUp { key: Key::Alt, .. }
+		);
+
 		match message {
 			InputPreprocessorMessage::DoubleClick { editor_mouse_state, modifier_keys } => {
 				self.double_tap_state = DoubleTapState::Idle;
@@ -156,6 +174,21 @@ impl<'a> MessageHandler<InputPreprocessorMessage, InputPreprocessorMessageContex
 				responses.add(InputMapperMessage::WheelScroll);
 			}
 		};
+
+		// TEMP: see above
+		let alt_after = self.keyboard.get(Key::Alt as usize);
+		if alt_before != alt_after || alt_key_event {
+			#[cfg(target_arch = "wasm32")]
+			let now = js_sys::Date::now();
+			#[cfg(not(target_arch = "wasm32"))]
+			let now = 0.;
+			let change = match (alt_before, alt_after) {
+				(false, true) => "DOWN",
+				(true, false) => "UP",
+				_ => "unchanged",
+			};
+			log::info!("[alt] {change} from {alt_source} at {now:.0} ms, pointer {:?}", self.mouse.position);
+		}
 	}
 
 	// Clean user input and if possible reconstruct it.
