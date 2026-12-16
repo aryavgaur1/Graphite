@@ -5,6 +5,7 @@ mod renderer;
 mod svg_backdrop;
 mod svg_blend_if;
 mod svg_layer_blend;
+pub mod svg_layer_ids;
 pub mod to_peniko;
 pub mod vello_scene_builder;
 

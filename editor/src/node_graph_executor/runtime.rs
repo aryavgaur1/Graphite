@@ -15,6 +15,7 @@ use graphene_std::ops::ConvertAsync;
 #[cfg(all(target_family = "wasm", feature = "wasm"))]
 use graphene_std::platform_application_io::canvas_utils::{Canvas, CanvasSurface, CanvasSurfaceHandle};
 use graphene_std::raster_types::Raster;
+use graphene_std::renderer::svg_layer_ids::SvgLayerNames;
 use graphene_std::runtime::AsyncRuntime;
 use graphene_std::vector::style::RenderMode;
 use graphene_std::{Context, NodeError, Poll};
@@ -58,7 +59,7 @@ pub struct NodeRuntime {
 
 	viewport_artwork: Option<ViewportArtwork>,
 
-	exports: Vec<(u64, RenderConfig, OutputHandle)>,
+	exports: Vec<(u64, RenderConfig, OutputHandle, SvgLayerNames)>,
 
 	/// The network the executor last compiled successfully, with previews applied.
 	old_graph: Option<NodeNetwork>,
@@ -113,6 +114,7 @@ pub enum GraphRuntimeRequest {
 	GraphUpdate(GraphUpdate),
 	ExecutionRequest(ExecutionRequest),
 	Export {
+		layer_names: SvgLayerNames,
 		id: u64,
 		render_config: RenderConfig,
 		network: NodeNetwork,
@@ -232,6 +234,7 @@ impl NodeRuntime {
 					self.dirty.store(true, Ordering::Release);
 				}
 				GraphRuntimeRequest::Export {
+					layer_names,
 					id,
 					render_config,
 					network,
@@ -244,7 +247,7 @@ impl NodeRuntime {
 					self.async_runtime().update_sources(self.executor.sources());
 					match inserted {
 						Some(output) => {
-							self.exports.push((id, render_config, output));
+							self.exports.push((id, render_config, output, layer_names));
 							self.dirty.store(true, Ordering::Release);
 						}
 						None => self.send_export(id, ExecutionResult::Uncompiled),
@@ -298,8 +301,8 @@ impl NodeRuntime {
 		let dirty = self.dirty.swap(false, Ordering::Acquire);
 
 		if dirty {
-			for (id, render_config, output) in std::mem::take(&mut self.exports) {
-				self.run_export(id, render_config, output).await;
+			for (id, render_config, output, layer_names) in std::mem::take(&mut self.exports) {
+				self.run_export(id, render_config, output, layer_names).await;
 			}
 		}
 
@@ -483,10 +486,14 @@ impl NodeRuntime {
 		Some(frame)
 	}
 
-	async fn run_export(&mut self, id: u64, render_config: RenderConfig, output: OutputHandle) {
-		let mut result = self.execute(&output, render_config);
+	async fn run_export(&mut self, id: u64, render_config: RenderConfig, output: OutputHandle, layer_names: SvgLayerNames) {
+		let context = graphene_std::OwnedContextImpl::default()
+			.with_varargs([Box::new(render_config), Box::new(layer_names.clone())])
+			.with_generations(self.async_runtime().snapshot())
+			.into_context();
+		let mut result = self.execute_with_context(&output, context);
 		if matches!(result, ExecutionResult::Pending | ExecutionResult::Partial(_)) {
-			self.exports.push((id, render_config, output));
+			self.exports.push((id, render_config, output, layer_names));
 			return;
 		}
 
@@ -541,6 +548,10 @@ impl NodeRuntime {
 
 	fn execute(&mut self, output: &OutputHandle, render_config: RenderConfig) -> ExecutionResult {
 		let context = render_config.into_context_with_generations(self.async_runtime().snapshot());
+		self.execute_with_context(output, context)
+	}
+
+	fn execute_with_context(&mut self, output: &OutputHandle, context: Context<'static>) -> ExecutionResult {
 		match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.executor.execute(output, context))) {
 			Ok(Ok(Poll::Pending)) => ExecutionResult::Pending,
 			Ok(Ok(Poll::Partial(value))) => ExecutionResult::Partial(value),
@@ -1278,6 +1289,71 @@ mod tests {
 		let source_map = editor.runtime.executor.tree().source_map();
 		let of_the_document = source_map.iter().filter(|(path, _)| path.first().is_some_and(|node| document.contains_key(node)));
 		of_the_document.map(|(path, (node, _))| (path.to_vec(), *node)).collect()
+	}
+
+	#[tokio::test]
+	async fn an_svg_export_names_duplicate_layers_and_leaves_unnamed_layers_without_ids() {
+		let mut editor = editor().await;
+		for name in ["my:doughnut", "my:doughnut", ""] {
+			let layer = editor.active_document().metadata().all_layers().next().unwrap().to_node();
+			editor.active_document_mut().network_interface.set_display_name(&layer, name.to_string(), &[]);
+			if !name.is_empty() {
+				editor.draw_rect(20., 20., 80., 80.).await;
+			}
+		}
+		send_export(&mut editor, FileType::Svg);
+		run(&mut editor).await;
+		let exported = editor
+			.dispatch(Message::Wake)
+			.into_iter()
+			.find_map(|message| match message {
+				FrontendMessage::TriggerSaveFile { content, .. } => Some(String::from_utf8(content.into_vec()).unwrap()),
+				_ => None,
+			})
+			.expect("the SVG export should finish");
+		let svg = usvg::roxmltree::Document::parse(&exported).unwrap();
+		let ids: Vec<_> = svg.descendants().filter_map(|node| node.attribute("id")).collect();
+		assert_eq!(ids, ["my:doughnut", "my:doughnut_2"]);
+		assert_eq!(svg.descendants().filter(|node| node.has_tag_name("path")).count(), 3);
+	}
+
+	#[tokio::test]
+	async fn an_svg_export_uses_the_layer_names_when_it_was_requested() {
+		let mut editor = editor().await;
+		let layer = editor.active_document().metadata().all_layers().next().unwrap().to_node();
+		editor.active_document_mut().network_interface.set_display_name(&layer, "Original".to_string(), &[]);
+		send_export(&mut editor, FileType::Svg);
+		editor.active_document_mut().network_interface.set_display_name(&layer, "Renamed".to_string(), &[]);
+		send_update(&mut editor);
+		run(&mut editor).await;
+		let messages = editor.dispatch(Message::Wake);
+		let exported = messages
+			.iter()
+			.find_map(|message| match message {
+				FrontendMessage::TriggerSaveFile { content, .. } => Some(String::from_utf8(content.clone().into_vec()).unwrap()),
+				_ => None,
+			})
+			.expect("the SVG export should finish");
+		assert!(exported.contains("id=\"Original\""), "{exported}");
+		assert!(!exported.contains("Renamed"));
+		assert!(!exported.contains("data-graphite-layer-name"));
+		let viewport = drawn_in(&messages).expect("the viewport should render");
+		assert!(!viewport.contains("id=\"Original\""));
+		assert!(!viewport.contains("id=\"Renamed\""));
+		assert!(!viewport.contains("data-graphite-layer-name"));
+
+		send_export(&mut editor, FileType::Svg);
+		run(&mut editor).await;
+		let renamed = editor
+			.dispatch(Message::Wake)
+			.into_iter()
+			.find_map(|message| match message {
+				FrontendMessage::TriggerSaveFile { content, .. } => Some(String::from_utf8(content.into_vec()).unwrap()),
+				_ => None,
+			})
+			.expect("the renamed SVG export should finish");
+		assert!(renamed.contains("id=\"Renamed\""), "{renamed}");
+		assert!(!renamed.contains("Original"));
 	}
 
 	#[tokio::test]

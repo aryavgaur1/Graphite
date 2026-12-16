@@ -174,6 +174,15 @@ fn render(
 		_ => unreachable!("Render node did not receive its requested data type"),
 	};
 
+	let data = match data {
+		Poll::Final(RenderOutputType::Svg { svg, image_data }) if render_params.for_export && !render_params.svg_layer_names.0.is_empty() => {
+			match rendering::svg_layer_ids::finish_svg_layer_ids(&svg) {
+				Ok(svg) => Poll::Final(RenderOutputType::Svg { svg, image_data }),
+				Err(error) => Poll::error(error),
+			}
+		}
+		data => data,
+	};
 	data.map(|data| Item::new_from_element(RenderOutput { data, metadata }))
 }
 
@@ -208,6 +217,12 @@ fn create_context(
 	let render_params = RenderParams {
 		render_mode: render_config.render_mode,
 		for_export: render_config.for_export,
+		svg_layer_names: ctx
+			.vararg(1)
+			.ok()
+			.and_then(|names| names.downcast_ref::<rendering::svg_layer_ids::SvgLayerNames>())
+			.cloned()
+			.unwrap_or_default(),
 		render_output_type,
 		scale: render_config.scale,
 		viewport_zoom: Some(logical_viewport.scale_magnitudes().x),

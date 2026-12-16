@@ -2977,6 +2977,9 @@ pub struct RenderParams {
 	pub render_output_type: RenderOutputType,
 	/// Are we exporting
 	pub for_export: bool,
+	pub svg_layer_names: crate::svg_layer_ids::SvgLayerNames,
+	/// The enclosing named layer, so its content does not repeat the same label.
+	pub svg_named_layer: Option<Vec<NodeId>>,
 	/// Are we generating a mask in this render pass? Used to see if fill should be multiplied with alpha.
 	pub for_mask: bool,
 	/// Are we generating a mask for alignment? Used to prevent unnecessary transforms in masks
@@ -4348,15 +4351,47 @@ fn add_graphic_item_outline_targets(item: ItemRef<'_, Graphic>, outlines: &mut V
 	outlines.extend(new_outlines);
 }
 
+fn render_named_layer_svg(path: Option<&NodeIdPath>, render: &mut SvgRender, params: &RenderParams, draw: impl FnOnce(&mut SvgRender, &RenderParams)) {
+	let name = path
+		.filter(|_| params.for_export && !params.for_mask && !params.inside_pattern && !params.svg_layer_names.0.is_empty())
+		.and_then(|path| {
+			let path = path.0.iter_element_values().copied().collect::<Vec<_>>();
+			if params.svg_named_layer.as_ref() == Some(&path) {
+				return None;
+			}
+			params
+				.svg_layer_names
+				.0
+				.get(&path)
+				.filter(|name| !name.is_empty())
+				.map(|name| (path, crate::svg_layer_ids::id_from_name(name)))
+		});
+	let Some((path, name)) = name else {
+		draw(render, params);
+		return;
+	};
+	let child_params = RenderParams {
+		svg_named_layer: Some(path),
+		..params.clone()
+	};
+	render.parent_tag(
+		"g",
+		|attributes| attributes.push(crate::svg_layer_ids::LAYER_NAME_ATTRIBUTE, name),
+		|render| draw(render, &child_params),
+	);
+}
+
 /// Draws each of the `list`'s items with `draw`, recording them as they're drawn for images of what lies beneath content drawn after them.
-fn render_list_items_svg<T: Clone + Send + Sync + 'static>(list: &List<T>, render: &mut SvgRender, render_params: &RenderParams, mut draw: impl FnMut(usize, &mut SvgRender))
+fn render_list_items_svg<T: Clone + Send + Sync + 'static>(list: &List<T>, render: &mut SvgRender, render_params: &RenderParams, mut draw: impl FnMut(usize, &mut SvgRender, &RenderParams))
 where
 	List<T>: Render,
 {
 	let record = render.record_drawn(|| list.clone(), render.transform, render_params);
 
 	for index in 0..list.len() {
-		draw(index, render);
+		render_named_layer_svg(list.attribute::<NodeIdPath>(ATTR_EDITOR_LAYER_PATH, index), render, render_params, |render, params| {
+			draw(index, render, params)
+		});
 		render.drew_items(record, index + 1);
 	}
 }
@@ -4370,7 +4405,18 @@ impl Render for Graphic {
 		);
 		let record = if lone_item { render.record_drawn(|| self.clone(), render.transform, render_params) } else { None };
 
-		match self {
+		let layer_path = match self {
+			Graphic::Graphic(item) => item.attribute::<NodeIdPath>(ATTR_EDITOR_LAYER_PATH),
+			Graphic::Vector(item) => item.attribute::<NodeIdPath>(ATTR_EDITOR_LAYER_PATH),
+			Graphic::RasterCPU(item) => item.attribute::<NodeIdPath>(ATTR_EDITOR_LAYER_PATH),
+			Graphic::RasterGPU(item) => item.attribute::<NodeIdPath>(ATTR_EDITOR_LAYER_PATH),
+			Graphic::Color(item) => item.attribute::<NodeIdPath>(ATTR_EDITOR_LAYER_PATH),
+			Graphic::Gradient(item) => item.attribute::<NodeIdPath>(ATTR_EDITOR_LAYER_PATH),
+			Graphic::Generator(item) => item.attribute::<NodeIdPath>(ATTR_EDITOR_LAYER_PATH),
+			Graphic::Text(item) => item.attribute::<NodeIdPath>(ATTR_EDITOR_LAYER_PATH),
+			_ => None,
+		};
+		render_named_layer_svg(layer_path, render, render_params, |render, render_params| match self {
 			Graphic::None(_) | Graphic::NoneList(_) => (),
 			Graphic::Graphic(item) => render_graphic_item_svg(ItemRef::Item(item), false, &mut None, render, render_params),
 			Graphic::Vector(item) => render_vector_item_svg(ItemRef::Item(item), false, &mut None, render, render_params),
@@ -4389,7 +4435,7 @@ impl Render for Graphic {
 			Graphic::GeneratorList(list) => list.render_svg(render, render_params),
 			Graphic::TextList(list) => list.render_svg(render, render_params),
 			Graphic::StrokeList(_) => (),
-		}
+		});
 
 		render.drew_items(record, 1);
 	}
@@ -4623,79 +4669,81 @@ impl Render for List<Artboard> {
 
 		for index in 0..self.len() {
 			let Some(content) = self.element(index).map(Artboard::as_graphic_list) else { continue };
-			let (location, dimensions, background, clip) = read_artboard_attributes(self, index);
+			render_named_layer_svg(self.attribute::<NodeIdPath>(ATTR_EDITOR_LAYER_PATH, index), render, render_params, |render, render_params| {
+				let (location, dimensions, background, clip) = read_artboard_attributes(self, index);
 
-			let x = location.x.min(location.x + dimensions.x);
-			let y = location.y.min(location.y + dimensions.y);
-			let width = dimensions.x.abs();
-			let height = dimensions.y.abs();
+				let x = location.x.min(location.x + dimensions.x);
+				let y = location.y.min(location.y + dimensions.y);
+				let width = dimensions.x.abs();
+				let height = dimensions.y.abs();
 
-			// Background, which goes inside a clipping artboard's group since a clip path isolates what blends inside it from anything outside
-			let outer_transform = render.transform;
-			let background_rect = |render: &mut SvgRender, offset: DVec2| {
-				render.leaf_tag("rect", |attributes| {
-					attributes.push("fill", format!("#{}", SRGBA8::from(background).to_rgb_hex()));
-					if background.a() < 1. {
-						attributes.push("fill-opacity", ((background.a() * 1000.).round() / 1000.).to_string());
-					}
-					attributes.push("x", (x - offset.x).to_string());
-					attributes.push("y", (y - offset.y).to_string());
-					attributes.push("width", width.to_string());
-					attributes.push("height", height.to_string());
-				});
+				// Background, which goes inside a clipping artboard's group since a clip path isolates what blends inside it from anything outside
+				let outer_transform = render.transform;
+				let background_rect = |render: &mut SvgRender, offset: DVec2| {
+					render.leaf_tag("rect", |attributes| {
+						attributes.push("fill", format!("#{}", SRGBA8::from(background).to_rgb_hex()));
+						if background.a() < 1. {
+							attributes.push("fill-opacity", ((background.a() * 1000.).round() / 1000.).to_string());
+						}
+						attributes.push("x", (x - offset.x).to_string());
+						attributes.push("y", (y - offset.y).to_string());
+						attributes.push("width", width.to_string());
+						attributes.push("height", height.to_string());
+					});
 
-				// Recorded as the artboard without its content, until the whole artboard is once it's drawn
-				let background_only = || List::new_from_item(Item::from_parts(Artboard::new(List::new()), self.clone_item_attributes(index)));
-				let background = render.record_drawn(background_only, outer_transform, render_params);
-				render.drew_items(background, 1);
-			};
-			if !clip {
-				background_rect(render, DVec2::ZERO);
-			}
+					// Recorded as the artboard without its content, until the whole artboard is once it's drawn
+					let background_only = || List::new_from_item(Item::from_parts(Artboard::new(List::new()), self.clone_item_attributes(index)));
+					let background = render.record_drawn(background_only, outer_transform, render_params);
+					render.drew_items(background, 1);
+				};
+				if !clip {
+					background_rect(render, DVec2::ZERO);
+				}
 
-			// Artwork
-			render.parent_tag(
-				// SVG group tag
-				"g",
-				// Group tag attributes
-				|attributes| {
-					let matrix = format_transform_matrix(DAffine2::from_translation(location));
-					if !matrix.is_empty() {
-						attributes.push(ATTR_TRANSFORM, matrix);
-					}
+				// Artwork
+				render.parent_tag(
+					// SVG group tag
+					"g",
+					// Group tag attributes
+					|attributes| {
+						let matrix = format_transform_matrix(DAffine2::from_translation(location));
+						if !matrix.is_empty() {
+							attributes.push(ATTR_TRANSFORM, matrix);
+						}
 
-					if clip {
-						let id = format!("artboard-{}", generate_uuid());
-						let selector = format!("url(#{id})");
+						if clip {
+							let id = format!("artboard-{}", generate_uuid());
+							let selector = format!("url(#{id})");
 
-						write!(
-							&mut attributes.0.svg_defs,
-							r##"<clipPath id="{id}"><rect x="{}" y="{}" width="{width}" height="{height}" /></clipPath>"##,
-							x - location.x,
-							y - location.y,
-						)
-						.unwrap();
-						let shapes = || vec![Affine::new(outer_transform.to_cols_array()) * kurbo::Rect::new(x, y, x + width, y + height).to_path(0.1)];
-						attributes.0.record_clip_shapes(&selector, shapes, render_params);
-						attributes.push("clip-path", selector);
-					}
-				},
-				// Artwork content
-				|render| {
-					// Everything inside is in the group's translated user space, the background included
-					let parent_transform = render.transform;
-					render.transform = parent_transform * DAffine2::from_translation(location);
+							write!(
+								&mut attributes.0.svg_defs,
+								r##"<clipPath id="{id}"><rect x="{}" y="{}" width="{width}" height="{height}" /></clipPath>"##,
+								x - location.x,
+								y - location.y,
+							)
+							.unwrap();
+							let shapes = || vec![Affine::new(outer_transform.to_cols_array()) * kurbo::Rect::new(x, y, x + width, y + height).to_path(0.1)];
+							attributes.0.record_clip_shapes(&selector, shapes, render_params);
+							attributes.push("clip-path", selector);
+						}
+					},
+					// Artwork content
+					|render| {
+						// Everything inside is in the group's translated user space, the background included
+						let parent_transform = render.transform;
+						render.transform = parent_transform * DAffine2::from_translation(location);
 
-					if clip {
-						background_rect(render, location);
-					}
+						if clip {
+							background_rect(render, location);
+						}
 
-					let mut render_params = render_params.clone();
-					render_params.artboard_background = Some(background);
-					content.render_svg(render, &render_params);
-					render.transform = parent_transform;
-				},
-			);
+						let mut render_params = render_params.clone();
+						render_params.artboard_background = Some(background);
+						content.render_svg(render, &render_params);
+						render.transform = parent_transform;
+					},
+				);
+			});
 
 			render.drew_items(record, index + 1);
 		}
@@ -4774,7 +4822,7 @@ impl Render for List<Graphic> {
 	fn render_svg(&self, render: &mut SvgRender, render_params: &RenderParams) {
 		let mut mask_state = None;
 
-		render_list_items_svg(self, render, render_params, |index, render| {
+		render_list_items_svg(self, render, render_params, |index, render, render_params| {
 			let next_clips = index + 1 < self.len() && self.element(index + 1).unwrap().had_clip_enabled();
 			render_graphic_item_svg(ItemRef::ListItem(self, index), next_clips, &mut mask_state, render, render_params);
 		});
@@ -5767,7 +5815,7 @@ impl Render for List<Vector> {
 	fn render_svg(&self, render: &mut SvgRender, render_params: &RenderParams) {
 		let mut clip_mask_state: Option<(u64, MaskType)> = None;
 
-		render_list_items_svg(self, render, render_params, |index, render| {
+		render_list_items_svg(self, render, render_params, |index, render, render_params| {
 			// A clip-flagged item is masked by its nearest preceding unflagged sibling, which a consecutive run shares
 			let next_clips = index + 1 < self.len() && self.attribute_cloned_or_default::<bool>(ATTR_CLIPPING_MASK, index + 1);
 			render_vector_item_svg(ItemRef::ListItem(self, index), next_clips, &mut clip_mask_state, render, render_params);
@@ -6313,7 +6361,7 @@ fn render_generator_item_to_vello(item: ItemRef<'_, Generator>, scene: &mut Vell
 
 impl Render for List<Generator> {
 	fn render_svg(&self, render: &mut SvgRender, render_params: &RenderParams) {
-		render_list_items_svg(self, render, render_params, |index, render| {
+		render_list_items_svg(self, render, render_params, |index, render, render_params| {
 			render_generator_item_svg(ItemRef::ListItem(self, index), render, render_params)
 		});
 	}
@@ -6362,7 +6410,7 @@ fn add_unit_square_click_target(transform: DAffine2, click_targets: &mut Vec<Cli
 
 impl Render for List<Raster<CPU>> {
 	fn render_svg(&self, render: &mut SvgRender, render_params: &RenderParams) {
-		render_list_items_svg(self, render, render_params, |index, render| {
+		render_list_items_svg(self, render, render_params, |index, render, render_params| {
 			render_raster_cpu_item_svg(ItemRef::ListItem(self, index), render, render_params)
 		});
 	}
@@ -6386,7 +6434,7 @@ impl Render for List<Raster<CPU>> {
 
 impl Render for List<Raster<GPU>> {
 	fn render_svg(&self, render: &mut SvgRender, render_params: &RenderParams) {
-		render_list_items_svg(self, render, render_params, |index, render| {
+		render_list_items_svg(self, render, render_params, |index, render, render_params| {
 			render_raster_gpu_item_svg(ItemRef::ListItem(self, index), render, render_params)
 		});
 	}
@@ -6482,7 +6530,7 @@ impl Render for List<brush_types::Stroke> {
 // For Vello, the scene records a viewport fill that covers whatever area each render draws.
 impl Render for List<Color> {
 	fn render_svg(&self, render: &mut SvgRender, render_params: &RenderParams) {
-		render_list_items_svg(self, render, render_params, |index, render| {
+		render_list_items_svg(self, render, render_params, |index, render, render_params| {
 			render_color_item_svg(ItemRef::ListItem(self, index), render, render_params)
 		});
 	}
@@ -6810,7 +6858,7 @@ fn gradient_control_interior_is_clickable(gradient_form: GradientForm) -> bool {
 
 impl Render for List<Gradient> {
 	fn render_svg(&self, render: &mut SvgRender, render_params: &RenderParams) {
-		render_list_items_svg(self, render, render_params, |index, render| {
+		render_list_items_svg(self, render, render_params, |index, render, render_params| {
 			render_gradient_item_svg(ItemRef::ListItem(self, index), render, render_params)
 		});
 	}
@@ -7728,7 +7776,9 @@ fn add_text_item_click_targets(item: ItemRef<'_, String>, click_targets: &mut Ve
 
 impl Render for List<String> {
 	fn render_svg(&self, render: &mut SvgRender, render_params: &RenderParams) {
-		render_list_items_svg(self, render, render_params, |index, render| render_text_item_svg(ItemRef::ListItem(self, index), render, render_params));
+		render_list_items_svg(self, render, render_params, |index, render, render_params| {
+			render_text_item_svg(ItemRef::ListItem(self, index), render, render_params)
+		});
 	}
 
 	fn render_to_vello(&self, scene: &mut VelloSceneBuilder, transform: DAffine2, render_params: &RenderParams) {

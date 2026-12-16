@@ -19,6 +19,7 @@ use graphene_std::color::SRGBA8;
 use graphene_std::list::{Item, List};
 use graphene_std::math::quad::Quad;
 use graphene_std::raster::{CPU, Raster};
+use graphene_std::renderer::svg_layer_ids::SvgLayerNames;
 use graphene_std::renderer::{RenderMetadata, graphic_list_bounding_box};
 use graphene_std::transform::Footprint;
 use graphene_std::vector::{Vector, VectorGeometry, graphic_types, no_paths, path, paths_from_list_row_attributes};
@@ -234,10 +235,11 @@ impl NodeGraphExecutor {
 		execution_id
 	}
 
-	fn queue_export(&mut self, network: NodeNetwork, resources: ResourceRegistry, render_config: RenderConfig, target: ExportTarget) -> Result<(), String> {
+	fn queue_export(&mut self, network: NodeNetwork, resources: ResourceRegistry, render_config: RenderConfig, target: ExportTarget, layer_names: SvgLayerNames) -> Result<(), String> {
 		let id = self.current_export_id;
 		self.current_export_id += 1;
 		let request = GraphRuntimeRequest::Export {
+			layer_names,
 			id,
 			render_config,
 			network,
@@ -286,7 +288,7 @@ impl NodeGraphExecutor {
 			..Default::default()
 		};
 
-		match self.queue_export(network, document.resources.registry.clone(), render_config, ExportTarget::Clipboard(id)) {
+		match self.queue_export(network, document.resources.registry.clone(), render_config, ExportTarget::Clipboard(id), Default::default()) {
 			Ok(()) => Message::NoOp,
 			Err(_) => no_svg,
 		}
@@ -513,7 +515,19 @@ impl NodeGraphExecutor {
 			for_eyedropper: false,
 		};
 
-		self.queue_export(network, document.resources.registry.clone(), render_config, ExportTarget::File(export_config))
+		let layer_names = document
+			.network_interface
+			.layer_paths()
+			.into_iter()
+			.filter(|_| export_format == graphene_std::application_io::ExportFormat::Svg)
+			.filter_map(|path| {
+				let (node_id, network_path) = path.split_last()?;
+				let name = &document.network_interface.node_metadata(node_id, network_path)?.persistent_metadata.display_name;
+				(!name.is_empty()).then(|| (path.clone(), name.clone()))
+			})
+			.collect();
+		let layer_names = SvgLayerNames(Arc::new(layer_names));
+		self.queue_export(network, document.resources.registry.clone(), render_config, ExportTarget::File(export_config), layer_names)
 	}
 
 	/// Applies the graph runtime's responses to the active document, giving back the layers whose thumbnails the runtime dropped meanwhile.
