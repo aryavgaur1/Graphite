@@ -505,6 +505,27 @@ fn with_the_grid_on_a_point_lands_on_it_unless_something_real_is_within_reach() 
 }
 
 #[test]
+fn a_constrained_point_can_snap_to_each_family_of_isometric_grid_lines() {
+	let angles = [90_f64, 30., 150.];
+	let grid = Grid::new(DVec2::ZERO, angles.map(|angle| (DVec2::from_angle(angle.to_radians()), 10.))).unwrap();
+	let horizontal = Locus::line(DVec2::new(0., 2.), DVec2::X);
+	let vertical = Locus::line(DVec2::new(5., 0.), DVec2::Y);
+
+	// Each crossing lies on only one grid line, so missing either slope cannot be masked by the other
+	for (free, required, expected) in [
+		(DVec2::new(9., 1.), horizontal, DVec2::new(10., 2.)),
+		(DVec2::new(6., 4.), vertical, DVec2::new(5., 5. / 3_f64.sqrt())),
+		(DVec2::new(6., -4.), vertical, DVec2::new(5., -5. / 3_f64.sqrt())),
+	] {
+		let mut stage = Stage::new([]);
+		stage.grid = Some(grid.clone());
+		let outcome = stage.point_along(free, None, required);
+		assert!(outcome.parameters.abs_diff_eq(expected, 1e-9), "{outcome:?}");
+		assert_eq!(outcome.snap, Snap::Grid);
+	}
+}
+
+#[test]
 fn the_same_gesture_on_screen_gives_the_same_snap_at_any_zoom() {
 	for zoom in [0.05, 1., 40.] {
 		let mut stage = Stage::new([rectangle(DVec2::ZERO, DVec2::new(100., 60.))]);

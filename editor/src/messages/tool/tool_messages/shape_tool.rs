@@ -1679,8 +1679,8 @@ mod test_shape_tool {
 	use crate::messages::portfolio::document::utility_types::network_interface::InputConnector;
 	use crate::messages::tool::common_functionality::graph_modification_utils::{self, get_arc_id};
 	use crate::messages::tool::common_functionality::shapes::shape_utility::{
-		ShapeType, arc_end_points, extract_arc_parameters, extract_circle_radius, extract_heart_parameters, extract_spiral_parameters, extract_star_parameters, regular_polygon_points,
-		star_vertex_position,
+		ShapeType, arc_end_points, extract_arc_parameters, extract_circle_radius, extract_heart_parameters, extract_polygon_parameters, extract_spiral_parameters, extract_star_parameters,
+		regular_polygon_points, star_vertex_position,
 	};
 	use crate::messages::tool::common_functionality::shapes::spiral_shape::calculate_spiral_endpoints;
 	use crate::messages::tool::common_functionality::snap_session::Kind;
@@ -1774,6 +1774,86 @@ mod test_shape_tool {
 			min.distance(expected[0]) < 1e-6 && max.distance(expected[1]) < 1e-6,
 			"the rectangle spans {min} to {max} rather than {expected:?}"
 		);
+	}
+
+	#[tokio::test]
+	async fn polygon_and_star_radii_and_transforms_follow_the_drawing_modifiers() {
+		for shape in [ShapeType::Polygon, ShapeType::Star] {
+			for (end, modifiers, radius, center, scale) in [
+				(DVec2::new(380., 340.), ModifierKeys::empty(), 20., DVec2::new(340., 320.), DVec2::new(2., 1.)),
+				(DVec2::new(340., 380.), ModifierKeys::empty(), 20., DVec2::new(320., 340.), DVec2::new(1., 2.)),
+				(DVec2::new(380., 340.), ModifierKeys::SHIFT, 40., DVec2::new(340., 340.), DVec2::ONE),
+				(DVec2::new(380., 340.), ModifierKeys::ALT, 40., DVec2::splat(300.), DVec2::new(2., 1.)),
+				(DVec2::new(380., 340.), ModifierKeys::SHIFT | ModifierKeys::ALT, 80., DVec2::splat(300.), DVec2::ONE),
+			] {
+				let mut editor = EditorTestUtils::create();
+				editor.new_document().await;
+				editor.active_document_mut().snapping_state.snapping_enabled = false;
+				press_drawing(&mut editor, shape, DVec2::splat(300.), modifiers).await;
+				editor.move_mouse(end.x, end.y, modifiers, MouseKeys::LEFT).await;
+				editor.left_mouseup(end.x, end.y, modifiers).await;
+
+				let layer = editor.get_selected_layer().await.expect("the drawn shape should be selected");
+				let document = editor.active_document();
+				assert_eq!(document.metadata().all_layers().count(), 1);
+				if shape == ShapeType::Polygon {
+					assert_eq!(extract_polygon_parameters(Some(layer), document), Some((5, radius)));
+				} else {
+					assert_eq!(extract_star_parameters(Some(layer), document), Some((5, radius, radius / 2.)));
+				}
+
+				let transform = document.metadata().document_to_viewport * document.metadata().transform_to_document(layer);
+				let expected = DAffine2::from_scale_angle_translation(scale, 0., center);
+				assert!(transform.abs_diff_eq(expected, 1e-6), "{shape:?} with {modifiers:?} had transform {transform:?}, expected {expected:?}");
+			}
+		}
+	}
+
+	#[tokio::test]
+	async fn canceling_a_polygon_or_star_with_the_right_mouse_button_removes_its_layer() {
+		for shape in [ShapeType::Polygon, ShapeType::Star] {
+			let mut editor = EditorTestUtils::create();
+			editor.new_document().await;
+			editor.select_tool(ToolType::Shape).await;
+			editor
+				.handle_message(ShapeToolMessage::UpdateOptions {
+					options: ShapeOptionsUpdate::ShapeType(shape),
+				})
+				.await;
+			editor.drag_tool_cancel_rmb(ToolType::Shape).await;
+
+			assert_eq!(editor.active_document().metadata().all_layers().count(), 0);
+		}
+	}
+
+	#[tokio::test]
+	async fn polygon_and_star_side_counts_stop_at_three_and_can_increase_again() {
+		for shape in [ShapeType::Polygon, ShapeType::Star] {
+			let mut editor = EditorTestUtils::create();
+			editor.new_document().await;
+			press_drawing(&mut editor, shape, DVec2::splat(300.), ModifierKeys::empty()).await;
+			editor.move_mouse(380., 380., ModifierKeys::empty(), MouseKeys::LEFT).await;
+			let layer = editor.get_selected_layer().await.expect("the shape being drawn should be selected");
+
+			for (message, expected) in [
+				(ShapeToolMessage::IncreaseSides, 6),
+				(ShapeToolMessage::DecreaseSides, 5),
+				(ShapeToolMessage::DecreaseSides, 4),
+				(ShapeToolMessage::DecreaseSides, 3),
+				(ShapeToolMessage::DecreaseSides, 3),
+				(ShapeToolMessage::IncreaseSides, 4),
+			] {
+				editor.handle_message(message).await;
+				let document = editor.active_document();
+				let sides = if shape == ShapeType::Polygon {
+					extract_polygon_parameters(Some(layer), document).map(|parameters| parameters.0)
+				} else {
+					extract_star_parameters(Some(layer), document).map(|parameters| parameters.0)
+				};
+				assert_eq!(sides, Some(expected), "{shape:?}");
+			}
+			editor.left_mouseup(380., 380., ModifierKeys::empty()).await;
+		}
 	}
 
 	#[tokio::test]
